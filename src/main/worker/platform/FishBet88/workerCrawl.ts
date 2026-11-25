@@ -23,7 +23,8 @@ if (!port) throw new Error('IllegalState')
 const KEEP_ALIVE_INTERVAL_MS = 10_000
 const CRAWL_INTERVAL_MS = 5_000
 const STRICT_MATCH = { orderID: 1, platformName: PLATFORM.FISHBET88 }
-const MESSAGE_NOT_SUPPORT_CORNER = 'Platform does not support Soccer Corner.'
+const MESSAGE_NOT_SUPPORT_CORNER =
+  'Platform does not support Soccer Corner,Booking and Specific 15Mins.'
 
 port.on('message', async (action: string) => {
   if (action == 'Start') {

@@ -54,11 +54,17 @@ export function formatOdds(input: string) {
   return input.trim()
 }
 
-export function convertOdd(input: number): number {
-  if (input <= 1) return Number(input.toFixed(2))
+const WEB_ODD_ADJUST = 100
 
-  const odd = input - 2
-  return Number(odd.toFixed(2))
+export function convertOdd(input: number, adjust = 0): number {
+  if (!input || isNaN(input)) return 0
+  const scaled = Math.round(input * 10000) + adjust
+  const odd = scaled <= 10000 ? scaled : scaled - 20000
+  return Math.round(odd / 100) / 100 || 0
+}
+
+export function convertOddLikeWeb(input: number): number {
+  return convertOdd(input, WEB_ODD_ADJUST)
 }
 
 function reverseConvertOdds(input: string): number {
@@ -112,8 +118,8 @@ export function pushRecord({ records, base, game, gid, ratioKey, rh, rc, rs, num
     typeOdd,
     type: typeOdd == 'TOTAL' ? 'OU' : 'HDP',
     altLineId: game[gid],
-    home_over: convertOdd(+game[rh]),
-    away_under: convertOdd(+game[rc]),
+    home_over: convertOddLikeWeb(+game[rh]),
+    away_under: convertOddLikeWeb(+game[rc]),
     hdp_point: rs != '' ? ratioValue(String(ratio), game[rs]) : ratioValue(String(ratio)),
     HDP: formatOdds(String(ratio))
   })

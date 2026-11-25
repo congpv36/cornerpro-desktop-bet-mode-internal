@@ -6,7 +6,6 @@ import { parentPort } from 'worker_threads'
 import { Account, clearTable, createModel, Setting } from '@db/model'
 import dataCrawlByPlatformSchema from '@db/schema/dataCrawlByPlatform'
 import { SettingSchemaType } from '@db/schema/setting'
-import { HttpsProxyAgent } from 'https-proxy-agent'
 import fetch from 'node-fetch'
 
 import {
@@ -15,6 +14,7 @@ import {
   GAME_TYPES,
   HDP_FH,
   HDP_FT,
+  MARKET_TYPES,
   OU_FH,
   OU_FT,
   SPREAD,
@@ -22,15 +22,21 @@ import {
 } from '@shared/common/constants'
 import { CONVERT_HDP } from '@shared/common/constants'
 import { AccountType, NameTeamType } from '@shared/common/types'
-import { OPTIONS_PROXY, STATUS_ACCOUNT, STATUS_LOGIN } from '@shared/main/constants'
+import { STATUS_ACCOUNT, STATUS_LOGIN } from '@shared/main/constants'
 
+import { accountLogToFile } from '@/worker/lib/accountLogToFile'
 import { isAccountActive } from '@/worker/lib/checkAccount'
 import { checkGameType } from '@/worker/lib/checkGameType'
 import { logAndNotify, logAndTriggerRelogin, logCrawlError } from '@/worker/lib/exitAccountWithLog'
+import {
+  getLeagueFilterBlockMessage,
+  isCrawlCycleCancelled,
+  startCrawlCycle,
+  watchLeagueFilterChange
+} from '@/worker/lib/filterRecordsByMarket'
 import { findActiveAccount } from '@/worker/lib/findActiveAccount'
 import { findStandardTeam } from '@/worker/lib/findStandardTeam'
 import { insertRecords } from '@/worker/lib/insertRecords'
-import { isProxyConfigValid } from '@/worker/lib/isProxyConfigValid'
 import { logTime } from '@/worker/lib/logTime'
 import { systemLogToFile } from '@/worker/lib/systemLogToFile'
 import { toPositiveNumber } from '@/worker/lib/toPositiveNumber'
@@ -41,12 +47,113 @@ import {
   buildHeadersPs3838,
   gameTypeMapPs3838
 } from '@/worker/platform/Ps3838/common/contants'
-import { buildPlatformUrl, buildTokenHeaders, parseTokens } from '@/worker/platform/Ps3838/helper'
+import {
+  buildPlatformUrl,
+  buildProxyAgent,
+  buildTokenHeaders,
+  parseTokens
+} from '@/worker/platform/Ps3838/helper'
 
 let gameType: string | null = null
 
+type OddLineConfig = {
+  period: string
+  sub: number
+  number: string | number
+  type: string
+  typeOdd: string
+  betType: string | number
+  skipZeroOdds: boolean
+  altLineIndex: number
+  pointIndex: number
+  overIndex: number
+  underIndex: number
+  specialOddIndex: number
+}
+
+type DetailFetchContext = {
+  loginURL: string
+  headers: Record<string, string>
+  proxyAgent?: any
+}
+
+const ODD_LINE_CONFIGS: readonly OddLineConfig[] = [
+  {
+    period: '0',
+    sub: 0,
+    number: FT,
+    type: 'HDP',
+    typeOdd: SPREAD,
+    betType: HDP_FT,
+    skipZeroOdds: true,
+    altLineIndex: 7,
+    pointIndex: 1,
+    overIndex: 3,
+    underIndex: 4,
+    specialOddIndex: 8
+  },
+  {
+    period: '0',
+    sub: 1,
+    number: FT,
+    type: 'OU',
+    typeOdd: TOTAL,
+    betType: OU_FT,
+    skipZeroOdds: true,
+    altLineIndex: 4,
+    pointIndex: 1,
+    overIndex: 2,
+    underIndex: 3,
+    specialOddIndex: 5
+  },
+  {
+    period: '1',
+    sub: 0,
+    number: FH,
+    type: 'HDP',
+    typeOdd: SPREAD,
+    betType: HDP_FH,
+    skipZeroOdds: false,
+    altLineIndex: 7,
+    pointIndex: 1,
+    overIndex: 3,
+    underIndex: 4,
+    specialOddIndex: 8
+  },
+  {
+    period: '1',
+    sub: 1,
+    number: FH,
+    type: 'OU',
+    typeOdd: TOTAL,
+    betType: OU_FH,
+    skipZeroOdds: false,
+    altLineIndex: 4,
+    pointIndex: 1,
+    overIndex: 2,
+    underIndex: 3,
+    specialOddIndex: 5
+  }
+]
+
+const BOOKING_ODD_LINE_CONFIGS: readonly OddLineConfig[] = ODD_LINE_CONFIGS.map((config) => ({
+  ...config,
+  sub: config.sub + 2
+}))
+
+const X_APP_DATA =
+  'dpAOW=q9pmurY_jhI_X;pctag=dc821180-c6c2-4fe5-adaa-5fd0e6fcce72;directusToken=TwEdnphtyxsfMpXoJkCkWaPsL2KJJ3lo;PCTR=1947977955312;BrowserSessionId=d4f68c87-aaba-4d2c-a108-403d6a0331ea;_og=QQ%3D%3D;_ulp=aEJSR05ZdTBuUjZxYldBTUhPQm0wZzFPcXdVbnd5dnhDZ3cwa040QUtlKzc1eHpJMlJOYUx3TG5FZitRcGdrcWJmbk5GWkltSDNQWEJPVkVDR0Npd3c9PXwyOTA2N2ZjNTRkNTk0ZDZlMWEzMzQzOTNiMjkxNDMyMA%3D%3D;custid=id%3DBCB3700234%26login%3D202609232059%26roundTrip%3D202609232059%26hash%3D09ED7967BCBEEBF58E94F9A79D74C272;_userDefaultView=COMPACT;__prefs=W251bGwsNCwxLDAsMSxudWxsLGZhbHNlLDAuMDAwMCxmYWxzZSx0cnVlLCJBTEwiLC0xLG51bGwsdHJ1ZSx0cnVlLGZhbHNlLGZhbHNlLG51bGwsbnVsbCx0cnVlLCJTTUFMTCIsMSx0cnVlXQ%3D%3D;lang=en_US'
+
+const formatName = (str: string) => str.replace(/ \(Corners\)$/, '').trim()
+const formatLeague = (str: string) => str.replace(/ Corners$/, '').trim()
+
 const port = parentPort
 if (!port) throw new Error('IllegalState')
+
+watchLeagueFilterChange(() => {
+  clearTable(PLATFORM.PS3838)
+  port.postMessage({ type: 'CrawlDone', platformName: PLATFORM.PS3838 })
+})
 
 port.on('message', async (action: string) => {
   if (action == 'Start') {
@@ -74,10 +181,31 @@ const handleCrawlData = async () => {
       continue
     }
 
+    startCrawlCycle()
     await fnCrawlData(account)
-    await setTimeout(5000)
+    if (!isCrawlCycleCancelled()) await setTimeout(5000)
   }
 }
+
+const RATE_LIMIT_BASE_MS = 30000
+const RATE_LIMIT_MAX_MS = 5 * 60 * 1000
+let rateLimitedUntil = 0
+let rateLimitBackoffMs = 0
+
+const isRateLimited = () => Date.now() < rateLimitedUntil
+
+const markRateLimited = (retryAfterSec?: number) => {
+  rateLimitBackoffMs = rateLimitBackoffMs
+    ? Math.min(rateLimitBackoffMs * 2, RATE_LIMIT_MAX_MS)
+    : RATE_LIMIT_BASE_MS
+  rateLimitedUntil = Date.now() + Math.max(rateLimitBackoffMs, (retryAfterSec ?? 0) * 1000)
+}
+
+const notifyRateLimited = (account: AccountType) => {
+  const seconds = Math.ceil((rateLimitedUntil - Date.now()) / 1000)
+  return logAndNotify(port, account, `Rate limited by Ps3838, retry in ${seconds}s...`)
+}
+
 const fnCrawlData = async (account: AccountType) => {
   const settings = Setting.findAll() as SettingSchemaType[]
   if (!settings.length) return
@@ -97,15 +225,12 @@ const fnCrawlData = async (account: AccountType) => {
     return
   }
 
-  const { status, data } = isProxyConfigValid(account)
-  const { newIpAddress, newPort, newUsername, newPassword } = data
+  if (isRateLimited()) {
+    await notifyRateLimited(account)
+    return
+  }
 
-  const proxyUrl =
-    status && account.proxyScope !== OPTIONS_PROXY.NONE
-      ? `http://${newUsername}:${newPassword}@${newIpAddress}:${newPort}`
-      : undefined
-
-  const proxyAgent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined
+  const { proxyAgent } = buildProxyAgent(account)
 
   const { ErrorCode, Message, cashBalance, outstanding, givenCredit, credit, currency } =
     await getBalancePs3838(account)
@@ -118,6 +243,20 @@ const fnCrawlData = async (account: AccountType) => {
   await logAndNotify(port, account, `Balance updated: ${cashBalance} ${currency}`, {
     fields: { cashBalance, outstanding, givenCredit, credit, currency }
   })
+
+  const leagueFilterBlockMessage = getLeagueFilterBlockMessage([
+    MARKET_TYPES.MAIN,
+    MARKET_TYPES.BOOKING
+  ])
+  if (leagueFilterBlockMessage) {
+    await logAndNotify(port, account, leagueFilterBlockMessage)
+    clearTable(PLATFORM.PS3838)
+    port.postMessage({ type: 'CrawlDone', platformName: PLATFORM.PS3838 })
+    return
+  }
+
+  const crawlMain = !getLeagueFilterBlockMessage([MARKET_TYPES.MAIN])
+  const crawlBooking = !getLeagueFilterBlockMessage([MARKET_TYPES.BOOKING])
 
   try {
     const tokens = parseTokens(accountInfo.token)
@@ -146,18 +285,32 @@ const fnCrawlData = async (account: AccountType) => {
     )
       return
 
+    const requestHeaders = {
+      ...buildHeadersPs3838(account, vHucode),
+      ...buildTokenHeaders(tokens),
+      'x-app-data': X_APP_DATA,
+      Cookie: account.cookie
+    }
+
     const url = `${account.loginURL}sports-service/sv/odds/events?mk=${mk}&sp=29&ot=4&btg=1&o=1&lg=&ev=&d=&l=100&v=0&me=0&more=false&c=MY&tm=0&g=QQ%3D%3D&pa=0&cl=100&_g=0&wm=dz&_=${Date.now()}&locale=en_US`
     const res = await fetch(url, {
       method: 'GET',
-      headers: {
-        ...buildHeadersPs3838(account, vHucode),
-        ...buildTokenHeaders(tokens),
-        'x-app-data':
-          'dpAOW=q9pmurY_jhI_X;pctag=dc821180-c6c2-4fe5-adaa-5fd0e6fcce72;directusToken=TwEdnphtyxsfMpXoJkCkWaPsL2KJJ3lo;PCTR=1947977955312;BrowserSessionId=d4f68c87-aaba-4d2c-a108-403d6a0331ea;_og=QQ%3D%3D;_ulp=aEJSR05ZdTBuUjZxYldBTUhPQm0wZzFPcXdVbnd5dnhDZ3cwa040QUtlKzc1eHpJMlJOYUx3TG5FZitRcGdrcWJmbk5GWkltSDNQWEJPVkVDR0Npd3c9PXwyOTA2N2ZjNTRkNTk0ZDZlMWEzMzQzOTNiMjkxNDMyMA%3D%3D;custid=id%3DBCB3700234%26login%3D202609232059%26roundTrip%3D202609232059%26hash%3D09ED7967BCBEEBF58E94F9A79D74C272;_userDefaultView=COMPACT;__prefs=W251bGwsNCwxLDAsMSxudWxsLGZhbHNlLDAuMDAwMCxmYWxzZSx0cnVlLCJBTEwiLC0xLG51bGwsdHJ1ZSx0cnVlLGZhbHNlLGZhbHNlLG51bGwsbnVsbCx0cnVlLCJTTUFMTCIsMSx0cnVlXQ%3D%3D;lang=en_US',
-        Cookie: account.cookie
-      },
+      headers: requestHeaders,
       ...(proxyAgent && { agent: proxyAgent })
     })
+
+    if (res.status === 429) {
+      const body = await res.json().catch(() => null)
+      markRateLimited(body?.retry_after)
+      await accountLogToFile(
+        account.platformName,
+        account.loginID,
+        `Rate limited (429) on events, backoff ${rateLimitBackoffMs / 1000}s`,
+        'Program'
+      )
+      await notifyRateLimited(account)
+      return
+    }
 
     const contentType = res.headers.get('content-type') || ''
     if (!contentType.includes('application/json')) {
@@ -167,12 +320,18 @@ const fnCrawlData = async (account: AccountType) => {
     }
 
     const resData = await res.json()
+    rateLimitBackoffMs = 0
 
-    let dataPs3838: any
-    if (mk === 0 || mk === 1) {
-      dataPs3838 = resData.n[0][2]
-    } else if (mk === 2) {
-      dataPs3838 = resData.l[0][2]
+    const dataKey = mk === 2 ? 'l' : 'n'
+    const dataPs3838: any[] = resData?.[dataKey]?.[0]?.[2] ?? []
+
+    if (!Array.isArray(resData?.[dataKey])) {
+      await accountLogToFile(
+        account.platformName,
+        account.loginID,
+        `Unexpected events response (mk=${mk}): ${JSON.stringify(resData).slice(0, 1000)}`,
+        'Program'
+      )
     }
 
     if (!dataPs3838.length) {
@@ -189,7 +348,13 @@ const fnCrawlData = async (account: AccountType) => {
       return
     }
 
-    await handleData({ dataPs3838, account })
+    const detailContext: DetailFetchContext = {
+      loginURL: account.loginURL,
+      headers: requestHeaders,
+      proxyAgent
+    }
+
+    await handleData({ dataPs3838, account, detailContext, crawlMain, crawlBooking })
   } catch (error) {
     await logCrawlError(port, account, error, 'Crawl Data Ps3838', {
       clearTablePlatform: PLATFORM.PS3838
@@ -197,18 +362,110 @@ const fnCrawlData = async (account: AccountType) => {
   }
 }
 
-const handleData = async ({ dataPs3838, account }) => {
+const DETAIL_FETCH_INTERVAL_MS = 300
+let lastDetailFetchAt = 0
+
+const fetchEventDetail = async (context: DetailFetchContext, idEvent: number) => {
+  const waitMs = lastDetailFetchAt + DETAIL_FETCH_INTERVAL_MS - Date.now()
+  if (waitMs > 0) await setTimeout(waitMs)
+  lastDetailFetchAt = Date.now()
+
+  const url = `${context.loginURL}sports-service/sv/compact/events?btg=1&c=&cl=100&d=&ec=&ev=${idEvent}&g=QQ%3D%3D&hle=false&ic=false&ice=false&inl=false&l=100&lang=&lg=&lv=&me=${idEvent}&me01=0&mk=3&more=false&o=1&ot=4&pa=0&pimo=0%2C1%2C8%2C39%2C2%2C3%2C6%2C7%2C4%2C5&pn=-1&pv=1&ru=&sp=29&tm=0&v=&locale=en_US&_=${Date.now()}&withCredentials=true`
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: context.headers,
+      ...(context.proxyAgent && { agent: context.proxyAgent })
+    })
+
+    if (res.status === 429) {
+      const body = await res.json().catch(() => null)
+      markRateLimited(body?.retry_after)
+      return null
+    }
+
+    const contentType = res.headers.get('content-type') || ''
+    if (!contentType.includes('application/json')) return null
+
+    return await res.json()
+  } catch (error) {
+    await systemLogToFile(
+      `Error Fetch Event Detail Ps3838 (${idEvent}): ${JSON.stringify(error)}`,
+      'Error'
+    )
+    return null
+  }
+}
+
+const buildOddRecords = (
+  event: any,
+  configs: readonly OddLineConfig[],
+  base: Record<string, any>
+) => {
+  const result: any[] = []
+
+  for (const oddConfig of configs) {
+    const lines = event?.[8]?.[oddConfig.period]?.[oddConfig.sub]
+    if (!Array.isArray(lines) || !lines.length) continue
+
+    for (const line of lines) {
+      if (!Array.isArray(line)) continue
+
+      const homeOver = +line[oddConfig.overIndex]
+      const awayUnder = +line[oddConfig.underIndex]
+      if (oddConfig.skipZeroOdds && (homeOver === 0 || awayUnder === 0)) continue
+
+      result.push({
+        ...base,
+        number: oddConfig.number,
+        type: oddConfig.type,
+        altLineId: line[oddConfig.altLineIndex],
+        hdp_point: line[oddConfig.pointIndex],
+        home_over: homeOver,
+        away_under: awayUnder,
+        typeOdd: oddConfig.typeOdd,
+        specialOdd: line[oddConfig.specialOddIndex],
+        betType: oddConfig.betType,
+        HDP: CONVERT_HDP[toPositiveNumber(line[oddConfig.pointIndex])]
+      })
+    }
+  }
+
+  return result
+}
+
+const isCrawlStopped = (account: AccountType) =>
+  !isAccountActive(account.id) ||
+  isCrawlCycleCancelled() ||
+  !gameType ||
+  !checkGameType(account.platformName, gameType)
+
+const handleData = async ({
+  dataPs3838,
+  account,
+  detailContext,
+  crawlMain,
+  crawlBooking
+}: {
+  dataPs3838: any[]
+  account: AccountType
+  detailContext: DetailFetchContext
+  crawlMain: boolean
+  crawlBooking: boolean
+}) => {
   clearTable(PLATFORM.PS3838)
 
   if (!gameType || gameType === GAME_TYPES.NONE) return
   const Ps3838 = createModel(PLATFORM.PS3838, dataCrawlByPlatformSchema)
+  const onLog = (message: string) => logAndNotify(port, account, message)
 
   const timeStart = new Date().getTime()
   const records: any[] = []
   const eventsLength = dataPs3838.length
 
   for (const [leagueIndex, league] of dataPs3838.entries()) {
-    if (!isAccountActive(account.id)) return
+    if (!isAccountActive(account.id) || isCrawlCycleCancelled()) return
     if (!checkGameType(account.platformName, gameType)) {
       await logAndNotify(port, account, 'GameType changed during crawl, stop processing.')
       return
@@ -218,10 +475,10 @@ const handleData = async ({ dataPs3838, account }) => {
     const [id, name, events] = league
 
     const hasCorners = name.toLowerCase().includes('corners')
-    if (!hasCorners) continue
+    if (hasCorners ? !crawlMain : !crawlBooking) continue
 
     for (const event of events) {
-      if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType)) return
+      if (isCrawlStopped(account)) return
 
       const idEvent = event[0]
       const home = event[1].trim()
@@ -238,9 +495,6 @@ const handleData = async ({ dataPs3838, account }) => {
         hour: '2-digit',
         minute: '2-digit'
       })
-
-      const formatName = (str: string) => str.replace(/ \(Corners\)$/, '').trim()
-      const formatLeague = (str: string) => str.replace(/ Corners$/, '').trim()
 
       const standardHomeName = findStandardTeam({
         nameTeam: formatName(home),
@@ -262,175 +516,59 @@ const handleData = async ({ dataPs3838, account }) => {
 
       if (gameType == GAME_TYPES.RUNNING && !score && !redCard && !stat) continue
 
-      if (event && event[8] && event[8]['0'] && event[8]['0'][0]) {
-        if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType)) return
-
-        const periodsFull = event[8]['0'][0]
-        if (periodsFull && periodsFull.length > 0) {
-          for (const periodFull of periodsFull) {
-            if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType))
-              return
-            if (+periodFull[3] == 0 || +periodFull[4] == 0) continue
-
-            records.push({
-              gameType,
-              date,
-              time,
-              platform: PLATFORM.PS3838,
-              idLeague: id,
-              nameLeague: name,
-              idEvent,
-              nameHome: home,
-              nameAway: away,
-              number: FT,
-              score,
-              redCard,
-              stat,
-              type: 'HDP',
-              altLineId: periodFull[7],
-              hdp_point: periodFull[1],
-              home_over: +periodFull[3],
-              away_under: +periodFull[4],
-              typeOdd: SPREAD,
-              league: standardHomeName?.league || name,
-              home: standardHomeName?.team || home,
-              away: standardAwayName?.team || away,
-              specialOdd: periodFull[8],
-              betType: HDP_FT,
-              HDP: CONVERT_HDP[toPositiveNumber(periodFull[1])]
-            })
-
-            insertRecords(records, Ps3838)
-          }
-        }
+      const base = {
+        gameType,
+        date,
+        time,
+        platform: PLATFORM.PS3838,
+        idLeague: id,
+        nameLeague: name,
+        idEvent,
+        nameHome: home,
+        nameAway: away,
+        score,
+        redCard,
+        stat,
+        league: standardHomeName?.league || name,
+        home: standardHomeName?.team || home,
+        away: standardAwayName?.team || away
       }
-      if (event && event[8] && event[8]['0'] && event[8]['0'][1]) {
-        if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType)) return
 
-        const totalsFull = event[8]['0'][1]
-        if (totalsFull && totalsFull.length > 0) {
-          for (const totalFull of totalsFull) {
-            if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType))
-              return
-            if (+totalFull[2] == 0 || +totalFull[3] == 0) continue
-
-            records.push({
-              gameType,
-              date,
-              time,
-              platform: PLATFORM.PS3838,
-              idLeague: id,
-              nameLeague: name,
-              idEvent,
-              nameHome: home,
-              nameAway: away,
-              number: FT,
-              score,
-              redCard,
-              stat,
-              type: 'OU',
-              altLineId: totalFull[4],
-              hdp_point: totalFull[1],
-              home_over: +totalFull[2],
-              away_under: +totalFull[3],
-              typeOdd: TOTAL,
-              league: standardHomeName?.league || name,
-              home: standardHomeName?.team || home,
-              away: standardAwayName?.team || away,
-              specialOdd: totalFull[5],
-              betType: OU_FT,
-              HDP: CONVERT_HDP[toPositiveNumber(totalFull[1])]
-            })
-
-            insertRecords(records, Ps3838)
-          }
+      if (hasCorners) {
+        records.push(
+          ...buildOddRecords(event, ODD_LINE_CONFIGS, { ...base, market: MARKET_TYPES.MAIN })
+        )
+      } else {
+        const detail = await fetchEventDetail(detailContext, idEvent)
+        if (isRateLimited()) {
+          await accountLogToFile(
+            account.platformName,
+            account.loginID,
+            `Rate limited (429) on event detail ${idEvent}, backoff ${rateLimitBackoffMs / 1000}s`,
+            'Program'
+          )
+          await notifyRateLimited(account)
+          return
         }
-      }
-      if (event && event[8] && event[8]['1'] && event[8]['1'][0]) {
-        if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType)) return
+        if (isCrawlStopped(account)) return
 
-        const periodsHalf = event[8]['1'][0]
-        if (periodsHalf && periodsHalf.length > 0) {
-          for (const periodHalf of periodsHalf) {
-            if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType))
-              return
-
-            records.push({
-              gameType,
-              date,
-              time,
-              platform: PLATFORM.PS3838,
-              idLeague: id,
-              nameLeague: name,
-              idEvent,
-              nameHome: home,
-              nameAway: away,
-              number: FH,
-              score,
-              redCard,
-              stat,
-              type: 'HDP',
-              altLineId: periodHalf[7],
-              hdp_point: periodHalf[1],
-              home_over: +periodHalf[3],
-              away_under: +periodHalf[4],
-              typeOdd: SPREAD,
-              league: standardHomeName?.league || name,
-              home: standardHomeName?.team || home,
-              away: standardAwayName?.team || away,
-              specialOdd: periodHalf[8],
-              betType: HDP_FH,
-              HDP: CONVERT_HDP[toPositiveNumber(periodHalf[1])]
+        const bookingEvent = detail?.be?.[3] ?? null
+        if (bookingEvent) {
+          records.push(
+            ...buildOddRecords(bookingEvent, BOOKING_ODD_LINE_CONFIGS, {
+              ...base,
+              market: MARKET_TYPES.BOOKING,
+              idEvent: bookingEvent[0]
             })
-
-            insertRecords(records, Ps3838)
-          }
-        }
-      }
-      if (event && event[8] && event[8]['1'] && event[8]['1'][1]) {
-        if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType)) return
-
-        const totalsHalf = event[8]['1'][1]
-        if (totalsHalf && totalsHalf.length > 0) {
-          for (const totalHalf of totalsHalf) {
-            if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType))
-              return
-
-            records.push({
-              gameType,
-              date,
-              time,
-              platform: PLATFORM.PS3838,
-              idLeague: id,
-              nameLeague: name,
-              idEvent,
-              nameHome: home,
-              nameAway: away,
-              number: FH,
-              score,
-              redCard,
-              stat,
-              type: 'OU',
-              altLineId: totalHalf[4],
-              hdp_point: totalHalf[1],
-              home_over: +totalHalf[2],
-              away_under: +totalHalf[3],
-              typeOdd: TOTAL,
-              league: standardHomeName?.league || name,
-              home: standardHomeName?.team || home,
-              away: standardAwayName?.team || away,
-              specialOdd: totalHalf[5],
-              betType: OU_FH,
-              HDP: CONVERT_HDP[toPositiveNumber(totalHalf[1])]
-            })
-
-            insertRecords(records, Ps3838)
-          }
+          )
         }
       }
 
-      if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType)) return
+      insertRecords(records, Ps3838, onLog)
+
+      if (isCrawlStopped(account)) return
     }
+
     const timeLeagueEnd = new Date().getTime()
     await logAndNotify(
       port,
@@ -440,10 +578,10 @@ const handleData = async ({ dataPs3838, account }) => {
   }
 
   if (records.length > 0) {
-    insertRecords(records, Ps3838)
+    insertRecords(records, Ps3838, onLog)
   }
 
-  if (!isAccountActive(account.id) || !checkGameType(account.platformName, gameType)) return
+  if (isCrawlStopped(account)) return
 
   port.postMessage({
     type: 'CrawlDone',

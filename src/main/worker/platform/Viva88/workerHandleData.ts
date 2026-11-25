@@ -14,13 +14,18 @@ import { EventViva88Type } from '@db/schema/eventViva88'
 import { LeagueViva88Type } from '@db/schema/leagueViva88'
 import { SettingSchemaType } from '@db/schema/setting'
 
-import { CONVERT_HDP, GAME_TYPES } from '@shared/common/constants'
+import { CONVERT_HDP, GAME_TYPES, MARKET_TYPES } from '@shared/common/constants'
 import { SPREAD, TOTAL } from '@shared/common/constants'
 import { DataCrawlType, NameLeagueType, NameTeamType } from '@shared/common/types'
 
+import { filterRecordsByMarket } from '@/worker/lib/filterRecordsByMarket'
 import { findStandardTeam } from '@/worker/lib/findStandardTeam'
 import { toPositiveNumber } from '@/worker/lib/toPositiveNumber'
 import { PLATFORM } from '@/worker/platform/platform.config'
+
+const BOOKING_LEAGUE_REGEX = /\s*-\s*BOOKINGS?\s*$/i
+const BOOKING_TEAM_REGEX = /\s*\(?\s*Total Bookings?\s*\)?\s*$/i
+const CORNER_TEAM_REGEX = /\s+No\.of.*$/
 
 const port = parentPort
 if (!port) throw new Error('IllegalState')
@@ -103,7 +108,8 @@ async function handleData(data: any) {
           }
 
           const hasCorners = leagueInfo.leaguenameen?.toLowerCase()?.includes(' - corners') || false
-          if (!hasCorners) continue
+          const hasBooking = BOOKING_LEAGUE_REGEX.test(leagueInfo.leaguenameen ?? '')
+          if (!hasCorners && !hasBooking) continue
 
           let findLeague: LeagueViva88Type | undefined
           if (leagueInfo.leagueid || leagueInfo.leaguenameen) {
@@ -177,8 +183,14 @@ async function handleData(data: any) {
           )
             continue
 
+          const isBooking = BOOKING_LEAGUE_REGEX.test(league.nameLeague)
           const formatTeamName = (name?: string) =>
-            name ? name.trim().replace(/\s+No\.of.*$/, '') : ''
+            name
+              ? name
+                  .trim()
+                  .replace(isBooking ? BOOKING_TEAM_REGEX : CORNER_TEAM_REGEX, '')
+                  .trim()
+              : ''
           const formatLeagueName = (name: string) => name.replace(/ - .*/, '')
 
           const standardHomeName = findStandardTeam({
@@ -198,8 +210,12 @@ async function handleData(data: any) {
               idEvent: matchInfo.matchid,
               nameHome: matchInfo.hteamnameen.trim(),
               nameAway: matchInfo.ateamnameen.trim(),
-              home: standardHomeName?.team || matchInfo.hteamnameen.trim(),
-              away: standardAwayName?.team || matchInfo.ateamnameen.trim(),
+              home:
+                standardHomeName?.team ||
+                (isBooking ? formatTeamName(matchInfo.hteamnameen) : matchInfo.hteamnameen.trim()),
+              away:
+                standardAwayName?.team ||
+                (isBooking ? formatTeamName(matchInfo.ateamnameen) : matchInfo.ateamnameen.trim()),
               idLeague: matchInfo.leagueid,
               liveawayscore: gameType == GAME_TYPES.RUNNING ? (matchInfo.liveawayscore ?? 0) : null,
               livehomescore: gameType == GAME_TYPES.RUNNING ? (matchInfo.livehomescore ?? 0) : null,
@@ -207,7 +223,9 @@ async function handleData(data: any) {
               awayred: matchInfo.awayred ?? null,
               homered: matchInfo.homered ?? null,
               nameLeague: league.nameLeague,
-              league: standardHomeName?.league || league.nameLeague,
+              league:
+                standardHomeName?.league ||
+                (isBooking ? formatLeagueName(league.nameLeague) : league.nameLeague),
               liveperiod: matchInfo.liveperiod ?? 1,
               isht: matchInfo.isht ? 'HT' : ''
             }
@@ -319,6 +337,9 @@ async function handleData(data: any) {
                 hour12: false
               })
               const dataSave = {
+                market: BOOKING_LEAGUE_REGEX.test(findLeague?.nameLeague ?? '')
+                  ? MARKET_TYPES.BOOKING
+                  : MARKET_TYPES.MAIN,
                 gameType,
                 date,
                 time,
@@ -467,7 +488,12 @@ function getElapsedTime(kickoffTimestamp, liveperiod, gameType) {
 }
 
 function insertRecords(records: any, Viva88Bet: Model) {
-  Viva88Bet.insertMany(records)
+  Viva88Bet.insertMany(
+    filterRecordsByMarket(records).map((record: any) => ({
+      ...record,
+      market: record.market ?? MARKET_TYPES.MAIN
+    }))
+  )
   records.length = 0
 }
 

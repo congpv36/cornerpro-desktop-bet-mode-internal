@@ -8,7 +8,7 @@ import dataCrawlByPlatformSchema from '@db/schema/dataCrawlByPlatform'
 import { SettingSchemaType } from '@db/schema/setting'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 
-import { CONVERT_HDP, GAME_TYPES } from '@shared/common/constants'
+import { CONVERT_HDP, GAME_TYPES, MARKET_TYPES } from '@shared/common/constants'
 import { AccountType, NameTeamType } from '@shared/common/types'
 import {
   OPTIONS_PROXY,
@@ -25,6 +25,13 @@ import {
   logCrawlError,
   updateAccountAndNotify
 } from '@/worker/lib/exitAccountWithLog'
+import {
+  filterRecordsByMarket,
+  getLeagueFilterBlockMessage,
+  isCrawlCycleCancelled,
+  startCrawlCycle,
+  watchLeagueFilterChange
+} from '@/worker/lib/filterRecordsByMarket'
 import { findActiveAccount } from '@/worker/lib/findActiveAccount'
 import { findStandardTeam } from '@/worker/lib/findStandardTeam'
 import { isProxyConfigValid } from '@/worker/lib/isProxyConfigValid'
@@ -52,6 +59,11 @@ let gameType: string | null = null
 const port = parentPort
 if (!port) throw new Error('IllegalState')
 
+watchLeagueFilterChange(() => {
+  clearTable(TABLE_NAME)
+  port.postMessage({ type: 'CrawlDone', platformName: PLATFORM['3IN1BET'] })
+})
+
 port.on('message', async (action: string) => {
   if (action === 'Start') {
     try {
@@ -76,8 +88,9 @@ const handleCrawlData = async () => {
       continue
     }
 
+    startCrawlCycle()
     await fnCrawlData(account)
-    await setTimeout(5000)
+    if (!isCrawlCycleCancelled()) await setTimeout(5000)
   }
 }
 
@@ -193,7 +206,25 @@ const fnCrawlData = async (account: AccountType) => {
       textLog: `Balance updated: ${userInfo.Balance ?? '0'} ${userInfo.Currency || 'USD'}`
     })
 
-    if (!isAccountActive(account.id)) return
+    if (!isAccountActive(account.id) || isCrawlCycleCancelled()) return
+
+    const leagueFilterBlockMessage = getLeagueFilterBlockMessage([
+      MARKET_TYPES.MAIN,
+      MARKET_TYPES.BOOKING,
+      MARKET_TYPES.SPECIFIC_15_MINS
+    ])
+    if (leagueFilterBlockMessage) {
+      await accountLogToFile(
+        account.platformName,
+        account.loginID,
+        leagueFilterBlockMessage,
+        'Program'
+      )
+      updateAccountAndNotify(port, account.id, { textLog: leagueFilterBlockMessage })
+      clearTable(TABLE_NAME)
+      port.postMessage({ type: 'CrawlDone', platformName: PLATFORM['3IN1BET'] })
+      return
+    }
 
     await accountLogToFile(
       account.platformName,
@@ -284,6 +315,23 @@ const handleData = async ({ dataOdds, account }) => {
   let processedCount = 0
 
   for (const dataOdd of dataOdds) {
+    if (!isAccountActive(account.id) || isCrawlCycleCancelled()) return
+
+    const currentSettings = Setting.findAll() as SettingSchemaType[]
+    const currentGameType = currentSettings[0]?.gameType
+    if (currentGameType !== gameType) {
+      await accountLogToFile(
+        account.platformName,
+        account.loginID,
+        `GameType changed during crawl, stop processing.`,
+        'Program'
+      )
+      updateAccountAndNotify(port, account.id, {
+        textLog: `GameType changed during crawl, stop processing.`
+      })
+      return
+    }
+
     if (dataOdd[4] !== 'Soccer') continue
 
     // Giải đấu
@@ -300,17 +348,40 @@ const handleData = async ({ dataOdds, account }) => {
 
     if ([nameLeague, nameHome, nameAway].some((name) => name.includes('Unknown'))) continue
 
-    if (!dataOdd[37]?.toUpperCase().includes('CORNERS') || nameHome.includes('1st Corner')) continue
+    const upperNameLeague = nameLeague.toUpperCase()
+    const market = upperNameLeague.includes('BOOKINGS')
+      ? MARKET_TYPES.BOOKING
+      : upperNameLeague.includes('SPECIFIC 15 MINS')
+        ? MARKET_TYPES.SPECIFIC_15_MINS
+        : upperNameLeague.includes('CORNERS')
+          ? MARKET_TYPES.MAIN
+          : null
+
+    if (!market) continue
+
+    if (market === MARKET_TYPES.MAIN && nameHome.includes('1st Corner')) continue
+
+    const baseLeagueName = nameLeague
+      .replace(/(\s*-\s*(CORNERS|BOOKINGS|SPECIFIC 15 MINS))+\s*$/i, '')
+      .trim()
+    const removeTeamSuffix = (name: string): string =>
+      name
+        .replace(/\s*\(\s*No\.?\s*of\s*Corners\s*\)\s*$/i, '')
+        .replace(/\s*\(\s*Total Bookings\s*\)\s*$/i, '')
+        .replace(/\s*\(\s*\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}\s*\)\s*$/, '')
+        .trim()
+    const baseHomeName = removeTeamSuffix(nameHome)
+    const baseAwayName = removeTeamSuffix(nameAway)
 
     const standardHomeName = findStandardTeam({
-      nameTeam: nameHome.replace(' (No.of Corners)', '').trim(),
-      nameLeague: nameLeague.replace(/ - CORNERS$/, '').trim(),
+      nameTeam: baseHomeName,
+      nameLeague: baseLeagueName,
       platform: PLATFORM['3IN1BET']
     }) as NameTeamType
 
     const standardAwayName = findStandardTeam({
-      nameTeam: nameAway.replace(' (No.of Corners)', '').trim(),
-      nameLeague: nameLeague.replace(/ - CORNERS$/, '').trim(),
+      nameTeam: baseAwayName,
+      nameLeague: baseLeagueName,
       platform: PLATFORM['3IN1BET']
     }) as NameTeamType
 
@@ -372,6 +443,7 @@ const handleData = async ({ dataOdds, account }) => {
 
     // Map ra dữ liệu insert
     const records = validConfigs.map((cfg) => ({
+      market,
       gameType,
       date,
       time,
@@ -383,9 +455,9 @@ const handleData = async ({ dataOdds, account }) => {
       isHomeStrong: indexCheck,
       nameHome,
       nameAway,
-      league: standardHomeName?.league || nameLeague,
-      home: standardHomeName?.team || nameHome,
-      away: standardAwayName?.team || nameAway,
+      league: standardHomeName?.league || baseLeagueName,
+      home: standardHomeName?.team || baseHomeName,
+      away: standardAwayName?.team || baseAwayName,
       redCard: GAME_TYPES.RUNNING == gameType ? '0-0' : null,
       score: cfg?.score || null,
       stat: formatStat(cfg?.stat || null),
@@ -399,7 +471,11 @@ const handleData = async ({ dataOdds, account }) => {
     }))
 
     if (records.length !== 0) {
-      IIIin1Bet.insertMany(records)
+      IIIin1Bet.insertMany(
+        filterRecordsByMarket(records, (textLog) =>
+          updateAccountAndNotify(port, account.id, { textLog })
+        )
+      )
     }
 
     processedCount++
