@@ -179,12 +179,15 @@ const fetchPreMatchEvents = async (
 
   if (await isCrawlCancelled(account, gameType)) return null
 
+  const body = JSON.stringify(buildEventsPayload(eventPathIdsStr, 1, buildEventsDateRange()))
+  const url = buildEventsUrl(body)
+
   const events = await fetchJson<EventItem_DafaBet[]>(
-    buildEventsUrl(),
+    url,
     {
       method: 'POST',
       headers: buildHeadersEvents(account),
-      body: JSON.stringify(buildEventsPayload(eventPathIdsStr, 1, buildEventsDateRange()))
+      body
     },
     account,
     proxyAgent
