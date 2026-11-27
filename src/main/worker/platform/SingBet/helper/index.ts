@@ -54,17 +54,11 @@ export function formatOdds(input: string) {
   return input.trim()
 }
 
-const WEB_ODD_ADJUST = 100
+export function convertOdd(input: number): number {
+  if (input <= 1) return Number(input.toFixed(2))
 
-export function convertOdd(input: number, adjust = 0): number {
-  if (!input || isNaN(input)) return 0
-  const scaled = Math.round(input * 10000) + adjust
-  const odd = scaled <= 10000 ? scaled : scaled - 20000
-  return Math.round(odd / 100) / 100 || 0
-}
-
-export function convertOddLikeWeb(input: number): number {
-  return convertOdd(input, WEB_ODD_ADJUST)
+  const odd = input - 2
+  return Number(odd.toFixed(2))
 }
 
 function reverseConvertOdds(input: string): number {
@@ -118,8 +112,8 @@ export function pushRecord({ records, base, game, gid, ratioKey, rh, rc, rs, num
     typeOdd,
     type: typeOdd == 'TOTAL' ? 'OU' : 'HDP',
     altLineId: game[gid],
-    home_over: convertOddLikeWeb(+game[rh]),
-    away_under: convertOddLikeWeb(+game[rc]),
+    home_over: convertOdd(+game[rh]),
+    away_under: convertOdd(+game[rc]),
     hdp_point: rs != '' ? ratioValue(String(ratio), game[rs]) : ratioValue(String(ratio)),
     HDP: formatOdds(String(ratio))
   })
@@ -146,8 +140,6 @@ export const fetchOptions = (account: AccountType, proxyAgent?: any) => ({
   ...(proxyAgent && { agent: proxyAgent })
 })
 
-// SSL verification is disabled (like curl -k / Postman) because some SingBet mirror
-// domains serve expired certificates
 export const getProxyAgent_SingBet = (account: AccountType) => {
   const { status, data } = isProxyConfigValid(account)
   if (!status || account.proxyScope === OPTIONS_PROXY.NONE) {
@@ -172,7 +164,6 @@ const SSL_ERROR_CODES = [
   'ERR_TLS_CERT_ALTNAME_INVALID'
 ]
 
-// Returns a readable message when the SingBet domain has an invalid SSL certificate, otherwise null
 export const getSslErrorMessage_SingBet = (account: AccountType, error: any): string | null => {
   const errorCode = [error?.code, error?.cause?.code, error?.errno, error?.cause?.errno].find(
     Boolean
