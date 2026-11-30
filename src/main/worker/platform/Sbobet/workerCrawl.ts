@@ -18,7 +18,7 @@ import { SettingSchemaType } from '@db/schema/setting'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 import fetch from 'node-fetch'
 
-import { CONVERT_HDP, GAME_TYPES, MARKET_TYPES } from '@shared/common/constants'
+import { CONVERT_HDP, GAME_TYPES } from '@shared/common/constants'
 import { SPREAD, TOTAL } from '@shared/common/constants'
 import {
   AccountType,
@@ -31,13 +31,6 @@ import { OPTIONS_PROXY, STATUS_ACCOUNT, STATUS_LOGIN } from '@shared/main/consta
 
 import { isAccountActive } from '@/worker/lib/checkAccount'
 import { logAndNotify, logAndTriggerRelogin } from '@/worker/lib/exitAccountWithLog'
-import {
-  filterRecordsByMarket,
-  getLeagueFilterBlockMessage,
-  isCrawlCycleCancelled,
-  startCrawlCycle,
-  watchLeagueFilterChange
-} from '@/worker/lib/filterRecordsByMarket'
 import { findStandardTeam } from '@/worker/lib/findStandardTeam'
 import { isProxyConfigValid } from '@/worker/lib/isProxyConfigValid'
 import { systemLogToFile } from '@/worker/lib/systemLogToFile'
@@ -59,11 +52,6 @@ interface Account {
 }
 const port = parentPort
 if (!port) throw new Error('IllegalState')
-
-watchLeagueFilterChange(() => {
-  clearTable(PLATFORM.SBOBET)
-  port.postMessage({ type: 'CrawlDone', platformName: PLATFORM.SBOBET })
-})
 
 port.on('message', async (action: string) => {
   if (action == 'Start') {
@@ -89,9 +77,8 @@ const handleCrawlData = async () => {
       continue
     }
 
-    startCrawlCycle()
     await fnCrawlData(account)
-    if (!isCrawlCycleCancelled()) await setTimeout(5000)
+    await setTimeout(5000)
     clearTable('EventSbobet')
     clearTable('LeagueSbobet')
     clearTable(PLATFORM.SBOBET)
@@ -143,14 +130,6 @@ const fnCrawlData = async (account: AccountType) => {
   await logAndNotify(port, account, `Balance updated: ${credit} ${currency}`, {
     fields: { credit, cashBalance, outstanding, givenCredit, currency }
   })
-
-  const leagueFilterBlockMessage = getLeagueFilterBlockMessage([MARKET_TYPES.MAIN])
-  if (leagueFilterBlockMessage) {
-    await logAndNotify(port, account, leagueFilterBlockMessage)
-    clearTable(PLATFORM.SBOBET)
-    port.postMessage({ type: 'CrawlDone', platformName: PLATFORM.SBOBET })
-    return
-  }
 
   try {
     const timeStart = new Date().getTime()
@@ -306,10 +285,8 @@ const checkGameType = () => {
   return true
 }
 
-const insertRecords = (records: any, Sbobet: Model, account: AccountType) => {
-  Sbobet.insertMany(
-    filterRecordsByMarket(records, (message) => logAndNotify(port, account, message))
-  )
+const insertRecords = (records: any, Sbobet: Model) => {
+  Sbobet.insertMany(records)
   records.length = 0
 }
 
@@ -335,8 +312,7 @@ const handleDataLeague = async ({ dataSbobet, account }) => {
   const eventsLength = filteredEvents.length
 
   for (const event of filteredEvents) {
-    if (!isAccountActive(account.id) || isCrawlCycleCancelled()) return false
-
+    if (!isAccountActive(account.id)) return false
     if (!checkGameType()) {
       await logAndNotify(port, account, 'GameType changed during crawl, stop processing.')
       return false
@@ -461,7 +437,7 @@ const handleDataLeague = async ({ dataSbobet, account }) => {
     }
   }
 
-  if (!isAccountActive(account.id) || isCrawlCycleCancelled() || !checkGameType()) return false
+  if (!isAccountActive(account.id) || !checkGameType()) return false
 
   const timeEnd = new Date().getTime()
   await logAndNotify(
@@ -480,8 +456,7 @@ const handleDataSbobetEvent = async ({ dataSbobetEvent, account }) => {
   const eventsLength = dataSbobetEvent.data.events.length
 
   for (const event of dataSbobetEvent.data.events) {
-    if (!isAccountActive(account.id) || isCrawlCycleCancelled()) return
-
+    if (!isAccountActive(account.id)) return
     if (!checkGameType()) {
       await logAndNotify(port, account, 'GameType changed during crawl, stop processing.')
       return
@@ -523,7 +498,7 @@ const handleDataSbobetEvent = async ({ dataSbobetEvent, account }) => {
     }
   }
 
-  if (!isAccountActive(account.id) || isCrawlCycleCancelled() || !checkGameType()) return
+  if (!isAccountActive(account.id) || !checkGameType()) return
 
   const timeEnd = new Date().getTime()
   await logAndNotify(
@@ -558,8 +533,7 @@ const handleDataSbobetOdds = async ({
     const timeStart = new Date().getTime()
     eventsLength--
 
-    if (!isAccountActive(account.id) || isCrawlCycleCancelled()) return
-
+    if (!isAccountActive(account.id)) return
     if (!checkGameType()) {
       await logAndNotify(port, account, 'GameType changed during crawl, stop processing.')
       return
@@ -673,8 +647,6 @@ const handleDataSbobetOdds = async ({
         })
 
         const dataSave = {
-          market: MARKET_TYPES.MAIN,
-
           gameType,
           date,
           time,
@@ -716,12 +688,12 @@ const handleDataSbobetOdds = async ({
 
         records.push(dataSave)
         if (records.length >= BATCH_SIZE) {
-          insertRecords(records, Sbobet, account)
+          insertRecords(records, Sbobet)
         }
       }
 
       if (records.length > 0) {
-        insertRecords(records, Sbobet, account)
+        insertRecords(records, Sbobet)
       }
     }
 
@@ -738,8 +710,7 @@ const handleDataSbobetOdds = async ({
     )
   }
 
-  if (!isAccountActive(account.id) || isCrawlCycleCancelled() || !checkGameType()) return
-
+  if (!isAccountActive(account.id) || !checkGameType()) return
   const timeEnd = new Date().getTime()
   await logAndNotify(
     port,

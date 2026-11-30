@@ -140,6 +140,8 @@ export const fetchOptions = (account: AccountType, proxyAgent?: any) => ({
   ...(proxyAgent && { agent: proxyAgent })
 })
 
+// SSL verification is disabled (like curl -k / Postman) because some SingBet mirror
+// domains serve expired certificates
 export const getProxyAgent_SingBet = (account: AccountType) => {
   const { status, data } = isProxyConfigValid(account)
   if (!status || account.proxyScope === OPTIONS_PROXY.NONE) {
@@ -164,6 +166,7 @@ const SSL_ERROR_CODES = [
   'ERR_TLS_CERT_ALTNAME_INVALID'
 ]
 
+// Returns a readable message when the SingBet domain has an invalid SSL certificate, otherwise null
 export const getSslErrorMessage_SingBet = (account: AccountType, error: any): string | null => {
   const errorCode = [error?.code, error?.cause?.code, error?.errno, error?.cause?.errno].find(
     Boolean

@@ -1,5 +1,4 @@
 import React, { useContext, useState } from 'react'
-import { useTranslation } from 'react-i18next'
 
 import { NotificationSave } from '@renderer/components/NotificationPopup/NotificationSave'
 import { LeagueFilterContext } from '@renderer/context/LeagueFilterContext'
@@ -7,15 +6,18 @@ import InformationCircle from '@renderer/icons/information-circle'
 
 const FooterLeagueFilter = () => {
   const context = useContext(LeagueFilterContext)
-  const { t } = useTranslation(['layout'])
-  const [showAlertMsg, setShowAlertMsg] = useState(false)
   if (!context) return null
 
   const { filterType } = context.filterType
-  const { betTypeConfig } = context.betType
-  const isAllowBetTypeEmpty = !Object.values(betTypeConfig.Allow).some(Boolean)
+  const { blockMajorLeague, allowMajorLeague } = context.actionCheckBoxMajorLeague
 
   const { setEnableEditLeagueFilter } = context.editLeagueFilter
+  const { listAllowLeagueTable, listBlockLeagueTable } = context.tableData as {
+    listAllowLeagueTable: { id: string | number; league: string }[]
+    listBlockLeagueTable: { id: string | number; league: string }[]
+  }
+
+  const [showAlertMsg, setShowAlertMsg] = useState(false)
 
   const handleOK = () => {
     setShowAlertMsg(false)
@@ -36,8 +38,8 @@ const FooterLeagueFilter = () => {
         2) &apos;%germany bundesliga&apos; will only match &apos;Germany Bundesliga&apos;
       </p>
       <div className="text-end pb-4 flex justify-between  whitespace-nowrap">
-        {filterType == 'Allow' && isAllowBetTypeEmpty ? (
-          <div className="text-red-color font-semibold ">{t('layout:all_leagues_blocked')}</div>
+        {filterType == 'Allow' && listAllowLeagueTable.length < 1 && allowMajorLeague == 0 ? (
+          <div className="text-red-color font-semibold ">All League are BLOCKED !</div>
         ) : (
           <div></div>
         )}
