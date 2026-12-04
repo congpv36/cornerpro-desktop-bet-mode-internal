@@ -119,6 +119,31 @@ export function pushRecord({ records, base, game, gid, ratioKey, rh, rc, rs, num
   })
 }
 
+const flattenGame_SingBet = (game: any) => {
+  const { PLAYS, ...rest } = game
+  const plays = PLAYS && typeof PLAYS === 'object' ? Object.values(PLAYS) : []
+  return Object.assign({}, ...plays.filter((p) => p && typeof p === 'object'), rest)
+}
+
+export const parseGameList_SingBet = (text: string): any[] => {
+  const raw = text.trim()
+
+  if (raw.startsWith('{')) {
+    const json = JSON.parse(raw)
+    const response = json?.response
+    if (!response || typeof response !== 'object' || json?.phpData?.CODE === 'noData') return []
+
+    return Object.keys(response)
+      .filter((key) => key.startsWith('GAME_'))
+      .map((key) => response[key])
+      .filter((game) => game && typeof game === 'object')
+      .map((game) => ({ game: flattenGame_SingBet(game) }))
+  }
+
+  const eventCollection = convertXmlStringToJson(raw)?.ec
+  return normalizeEvents(eventCollection)
+}
+
 export const normalizeEvents = (events: any): any[] => {
   if (Array.isArray(events)) return events
   if (events && typeof events === 'object') return [events]

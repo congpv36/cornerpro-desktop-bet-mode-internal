@@ -1,7 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import fetch from 'node-fetch'
 
-import { GAME_TYPES } from '@shared/common/constants'
 import { AccountType } from '@shared/common/types'
 
 import { accountLogToFile } from '@/worker/lib/accountLogToFile'
@@ -12,10 +11,9 @@ import {
 } from '@/worker/platform/SingBet/common/constants'
 import {
   buildPlatformUrl_SingBet,
-  convertXmlStringToJson,
   getProxyAgent_SingBet,
   getSslErrorMessage_SingBet,
-  normalizeEvents
+  parseGameList_SingBet
 } from '@/worker/platform/SingBet/helper'
 
 export const getDataSingBet = async (account: AccountType, gameType: string) => {
@@ -33,7 +31,7 @@ export const getDataSingBet = async (account: AccountType, gameType: string) => 
       p3type: '',
       date: 'all',
       gtype: 'ft',
-      ltype: '3',
+      ltype: account.ltype || '3',
       cupFantasy: 'N',
       sorttype: 'L',
       specialClick: '',
@@ -67,19 +65,10 @@ export const getDataSingBet = async (account: AccountType, gameType: string) => 
       body: body.toString()
     })
 
-    const xmlText = await res.text()
-    const dataJson = convertXmlStringToJson(xmlText)
+    const resText = await res.text()
+    const resultData = parseGameList_SingBet(resText)
 
-    const eventCollection = dataJson?.ec
-
-    const resultData =
-      gameType === GAME_TYPES.RUNNING
-        ? eventCollection
-          ? [eventCollection]
-          : []
-        : eventCollection || []
-
-    if (!resultData || resultData?.length == 0) {
+    if (!resultData.length) {
       await accountLogToFile(
         account.platformName,
         account.loginID,
@@ -92,7 +81,7 @@ export const getDataSingBet = async (account: AccountType, gameType: string) => 
     return {
       code: 0,
       message: `Data received. Processing started...`,
-      data: normalizeEvents(resultData)
+      data: resultData
     }
   } catch (error: any) {
     console.error('Error getData SingBet:', error)

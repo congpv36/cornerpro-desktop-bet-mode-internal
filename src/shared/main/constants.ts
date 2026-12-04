@@ -143,7 +143,8 @@ export const DEFAULT_ACCOUNT_STATUS = {
   host: null,
   cookie: null,
   socketUrl: null,
-  uid: null
+  uid: null,
+  ltype: null
 }
 
 export const STATUS_LOGIN = {
